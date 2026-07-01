@@ -226,15 +226,25 @@ class AkshareFundAdapter:
         fetched_at: datetime,
         source_url: str,
     ) -> list[Holding]:
-        parsed_rows: list[tuple[pd.Series, date]] = []
+        parsed_rows: list[tuple[pd.Series, date, float]] = []
         for _, row in frame.iterrows():
             report_period = _parse_report_period(row.get("季度"))
-            if report_period is not None:
-                parsed_rows.append((row, report_period))
+            weight = _parse_percentage(row.get("占净值比例"))
+            if report_period is not None and weight is not None:
+                parsed_rows.append((row, report_period, weight))
         if not parsed_rows:
             return []
 
-        data_date = max(report_period for _, report_period in parsed_rows)
+        data_date = max(report_period for _, report_period, _ in parsed_rows)
+        selected_rows = sorted(
+            (
+                row
+                for row in parsed_rows
+                if row[1] == data_date
+            ),
+            key=lambda row: row[2],
+            reverse=True,
+        )[:10]
         source = SourceRecord(
             label=f"{'股票' if asset_type == 'stock' else '债券'}持仓",
             url=source_url,
@@ -246,11 +256,11 @@ class AkshareFundAdapter:
                 asset_type=asset_type,
                 code=str(row[code_column]),
                 name=str(row[name_column]),
-                weight=_parse_percentage(row.get("占净值比例")),
+                weight=weight,
                 report_period=report_period,
                 source=source,
             )
-            for row, report_period in parsed_rows
+            for row, report_period, weight in selected_rows
         ]
 
     @staticmethod
@@ -295,11 +305,12 @@ def _parse_scale(value: Any) -> float | None:
     return float(match.group()) if match else None
 
 
-def _parse_percentage(value: Any) -> float:
+def _parse_percentage(value: Any) -> float | None:
     if value is None or pd.isna(value):
-        return float("nan")
+        return None
     text = str(value).strip().removesuffix("%")
-    return float(text) / 100
+    parsed = pd.to_numeric(text, errors="coerce")
+    return None if pd.isna(parsed) else float(parsed) / 100
 
 
 def _format_fee_tiers(

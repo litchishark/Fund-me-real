@@ -173,3 +173,136 @@ def test_bond_endpoint_failure_keeps_other_fetched_categories():
     assert result.bond_holdings == []
     assert "bond_holdings" not in result.field_sources
     assert result.errors == ["债券持仓：接口超时"]
+
+
+class MultiPeriodAkshare(FakeAkshare):
+    def fund_portfolio_hold_em(self, symbol: str, date: str) -> pd.DataFrame:
+        latest = pd.DataFrame(
+            {
+                "股票代码": [f"S{number:02d}" for number in range(1, 13)],
+                "股票名称": [f"股票{number}" for number in range(1, 13)],
+                "占净值比例": [f"{number}%" for number in range(1, 13)],
+                "季度": ["2024年4季度股票投资明细"] * 12,
+            }
+        )
+        older = pd.DataFrame(
+            {
+                "股票代码": ["OLD-S"],
+                "股票名称": ["旧股票"],
+                "占净值比例": ["99%"],
+                "季度": ["2024年3季度股票投资明细"],
+            }
+        )
+        return pd.concat([older, latest], ignore_index=True)
+
+    def fund_portfolio_bond_hold_em(
+        self, symbol: str, date: str
+    ) -> pd.DataFrame:
+        latest = pd.DataFrame(
+            {
+                "债券代码": [f"B{number:02d}" for number in range(1, 12)],
+                "债券名称": [f"债券{number}" for number in range(1, 12)],
+                "占净值比例": [number for number in range(1, 12)],
+                "季度": ["2024年3季度债券投资明细"] * 11,
+            }
+        )
+        newer_stock_period_only = pd.DataFrame(
+            {
+                "债券代码": ["OLD-B"],
+                "债券名称": ["旧债券"],
+                "占净值比例": [99],
+                "季度": ["2024年2季度债券投资明细"],
+            }
+        )
+        return pd.concat([newer_stock_period_only, latest], ignore_index=True)
+
+
+def test_holdings_select_latest_period_per_asset_then_sort_and_cap_at_ten():
+    result = AkshareFundAdapter(
+        MultiPeriodAkshare(), clock=lambda: NOW
+    ).fetch("012345")
+
+    assert [item.code for item in result.stock_holdings] == [
+        "S12",
+        "S11",
+        "S10",
+        "S09",
+        "S08",
+        "S07",
+        "S06",
+        "S05",
+        "S04",
+        "S03",
+    ]
+    assert {item.report_period for item in result.stock_holdings} == {
+        date(2024, 12, 31)
+    }
+    assert result.field_sources["stock_holdings"].data_date == date(2024, 12, 31)
+    assert [item.code for item in result.bond_holdings] == [
+        "B11",
+        "B10",
+        "B09",
+        "B08",
+        "B07",
+        "B06",
+        "B05",
+        "B04",
+        "B03",
+        "B02",
+    ]
+    assert {item.report_period for item in result.bond_holdings} == {
+        date(2024, 9, 30)
+    }
+    assert result.field_sources["bond_holdings"].data_date == date(2024, 9, 30)
+
+
+class MalformedPercentageAkshare(FakeAkshare):
+    def fund_open_fund_info_em(
+        self, symbol: str, indicator: str
+    ) -> pd.DataFrame:
+        return pd.DataFrame(
+            {
+                "净值日期": ["2025-01-01", "2025-01-02", "2025-01-03"],
+                "单位净值": ["1.20", "1.21", "1.22"],
+                "日增长率": ["1.00%", "--", "-0.50%"],
+            }
+        )
+
+    def fund_portfolio_hold_em(self, symbol: str, date: str) -> pd.DataFrame:
+        return pd.DataFrame(
+            {
+                "股票代码": ["VALID-1", "INVALID", "VALID-2"],
+                "股票名称": ["有效一", "无效", "有效二"],
+                "占净值比例": ["8.25%", "--", 3.5],
+                "季度": ["2024年4季度股票投资明细"] * 3,
+            }
+        )
+
+
+def test_malformed_daily_return_is_nan_without_discarding_nav_siblings():
+    result = AkshareFundAdapter(
+        MalformedPercentageAkshare(), clock=lambda: NOW
+    ).fetch("012345")
+
+    assert result.nav["nav"].tolist() == pytest.approx([1.2, 1.21, 1.22])
+    assert result.nav["daily_return"].iloc[0] == pytest.approx(0.01)
+    assert pd.isna(result.nav["daily_return"].iloc[1])
+    assert result.nav["daily_return"].iloc[2] == pytest.approx(-0.005)
+    assert "nav" in result.field_sources
+    assert not any(error.startswith("净值走势：") for error in result.errors)
+
+
+def test_malformed_holding_weight_skips_only_that_row():
+    result = AkshareFundAdapter(
+        MalformedPercentageAkshare(), clock=lambda: NOW
+    ).fetch("012345")
+
+    assert [item.code for item in result.stock_holdings] == [
+        "VALID-1",
+        "VALID-2",
+    ]
+    assert [item.weight for item in result.stock_holdings] == pytest.approx(
+        [0.0825, 0.035]
+    )
+    assert "stock_holdings" in result.field_sources
+    assert not any(error.startswith("股票持仓：") for error in result.errors)
