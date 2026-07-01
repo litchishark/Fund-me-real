@@ -1,3 +1,4 @@
+import math
 from dataclasses import FrozenInstanceError
 from datetime import date
 
@@ -97,9 +98,10 @@ def test_normalizes_timestamps_before_deduplicating_nav_dates():
             "date": [
                 "2023-01-01 09:00:00",
                 "2023-01-01 16:00:00",
+                "2023-06-01 16:00:00",
                 "2024-01-01 16:00:00",
             ],
-            "nav": [90.0, 100.0, 110.0],
+            "nav": [90.0, 100.0, 105.0, 110.0],
         }
     )
 
@@ -113,33 +115,54 @@ def test_normalizes_timestamps_before_deduplicating_nav_dates():
     assert metrics.cumulative_return == pytest.approx(0.10)
 
 
-def test_nonzero_risk_free_rate_reduces_sharpe_ratio():
+def test_daily_nav_series_has_exact_annualized_volatility_and_sharpe_ratio():
+    dates = pd.date_range("2023-01-01", "2024-01-01", freq="D")
+    daily_returns = pd.Series(
+        [0.01 if day % 2 == 0 else -0.005 for day in range(len(dates) - 1)]
+    )
+    nav_values = pd.concat(
+        [pd.Series([100.0]), 100.0 * (1.0 + daily_returns).cumprod()],
+        ignore_index=True,
+    )
+    nav = pd.DataFrame(
+        {
+            "date": dates,
+            "nav": nav_values,
+        }
+    )
+    annual_risk_free_rate = 0.03
+
+    metrics = calculate_period_metrics(
+        nav,
+        years=1,
+        annual_risk_free_rate=annual_risk_free_rate,
+        as_of="2024-01-01",
+    )
+    zero_rate_metrics = calculate_period_metrics(
+        nav, years=1, annual_risk_free_rate=0.0, as_of="2024-01-01"
+    )
+
+    assert metrics is not None
+    assert zero_rate_metrics is not None
+    assert metrics.annual_volatility == pytest.approx(0.11922179170117497)
+    assert metrics.sharpe_ratio == pytest.approx(5.079755451280733)
+    assert zero_rate_metrics.sharpe_ratio is not None
+    assert metrics.sharpe_ratio < zero_rate_metrics.sharpe_ratio
+
+
+def test_drops_nonpositive_nav_values_and_returns_only_finite_metrics():
     nav = pd.DataFrame(
         {
             "date": pd.to_datetime(
-                ["2023-01-02", "2023-04-03", "2023-07-03", "2024-01-02"]
+                [
+                    "2023-01-01",
+                    "2023-01-02",
+                    "2023-01-03",
+                    "2023-01-04",
+                    "2024-01-01",
+                ]
             ),
-            "nav": [100.0, 110.0, 108.0, 125.0],
-        }
-    )
-
-    zero_rate = calculate_period_metrics(
-        nav, years=1, annual_risk_free_rate=0.0, as_of="2024-01-02"
-    )
-    nonzero_rate = calculate_period_metrics(
-        nav, years=1, annual_risk_free_rate=0.05, as_of="2024-01-02"
-    )
-
-    assert zero_rate is not None and zero_rate.sharpe_ratio is not None
-    assert nonzero_rate is not None and nonzero_rate.sharpe_ratio is not None
-    assert nonzero_rate.sharpe_ratio < zero_rate.sharpe_ratio
-
-
-def test_fewer_than_two_daily_returns_has_no_sharpe_ratio():
-    nav = pd.DataFrame(
-        {
-            "date": pd.to_datetime(["2023-01-01", "2024-01-01"]),
-            "nav": [100.0, 110.0],
+            "nav": [100.0, 0.0, 101.0, -5.0, 103.0],
         }
     )
 
@@ -148,15 +171,44 @@ def test_fewer_than_two_daily_returns_has_no_sharpe_ratio():
     )
 
     assert metrics is not None
-    assert pd.isna(metrics.annual_volatility)
-    assert metrics.sharpe_ratio is None
+    assert metrics.cumulative_return == pytest.approx(0.03)
+    assert metrics.max_drawdown == pytest.approx(0.0)
+    assert all(
+        math.isfinite(value)
+        for value in (
+            metrics.cumulative_return,
+            metrics.max_drawdown,
+            metrics.annual_volatility,
+            metrics.sharpe_ratio,
+        )
+    )
+
+
+@pytest.mark.parametrize("invalid_nav", [0.0, -1.0])
+def test_returns_none_when_nonpositive_nav_leaves_insufficient_history(invalid_nav):
+    nav = pd.DataFrame(
+        {
+            "date": pd.to_datetime(
+                ["2023-01-01", "2023-06-01", "2024-01-01"]
+            ),
+            "nav": [100.0, invalid_nav, invalid_nav],
+        }
+    )
+
+    assert (
+        calculate_period_metrics(
+            nav, years=1, annual_risk_free_rate=0.0, as_of="2024-01-01"
+        )
+        is None
+    )
 
 
 def test_calculate_all_periods_returns_one_three_and_five_year_results():
+    dates = pd.date_range("2019-01-01", "2024-01-01", freq="D")
     nav = pd.DataFrame(
         {
-            "date": pd.date_range("2019-01-01", "2024-01-01", freq="YS"),
-            "nav": [100.0, 105.0, 110.0, 120.0, 130.0, 140.0],
+            "date": dates,
+            "nav": [100.0 + day * 0.01 for day in range(len(dates))],
         }
     )
 

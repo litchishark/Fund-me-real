@@ -26,7 +26,9 @@ def _normalize_nav(nav: pd.DataFrame) -> pd.DataFrame:
     ).dt.normalize()
     normalized["nav"] = pd.to_numeric(normalized["nav"], errors="coerce")
     normalized = normalized.dropna(subset=["date", "nav"])
-    normalized = normalized[normalized["nav"].map(math.isfinite)]
+    normalized = normalized[
+        normalized["nav"].map(math.isfinite) & (normalized["nav"] > 0)
+    ]
     normalized = normalized.drop_duplicates(subset="date", keep="last")
     return normalized.sort_values("date").reset_index(drop=True)
 
@@ -63,26 +65,41 @@ def calculate_period_metrics(
         return None
 
     daily = available["nav"].pct_change().dropna()
+    if len(daily) < 2 or not daily.map(math.isfinite).all():
+        return None
+
     cumulative_return = available["nav"].iloc[-1] / available["nav"].iloc[0] - 1
     drawdown = available["nav"] / available["nav"].cummax() - 1
     daily_std = daily.std(ddof=1)
     annual_volatility = daily_std * math.sqrt(trading_days)
+    max_drawdown = drawdown.min()
+    if not all(
+        math.isfinite(value)
+        for value in (cumulative_return, max_drawdown, daily_std, annual_volatility)
+    ):
+        return None
 
     sharpe_ratio = None
-    if len(daily) >= 2 and daily_std != 0:
+    if (
+        daily_std != 0
+        and math.isfinite(annual_risk_free_rate)
+        and annual_risk_free_rate > -1
+    ):
         daily_risk_free_rate = (
             (1 + annual_risk_free_rate) ** (1 / trading_days) - 1
         )
-        sharpe_ratio = (
+        calculated_sharpe = (
             (daily - daily_risk_free_rate).mean() / daily_std
         ) * math.sqrt(trading_days)
+        if math.isfinite(calculated_sharpe):
+            sharpe_ratio = calculated_sharpe
 
     return PeriodMetrics(
         years=years,
         start_date=start.date(),
         end_date=available["date"].iloc[-1].date(),
         cumulative_return=float(cumulative_return),
-        max_drawdown=float(drawdown.min()),
+        max_drawdown=float(max_drawdown),
         annual_volatility=float(annual_volatility),
         sharpe_ratio=None if sharpe_ratio is None else float(sharpe_ratio),
     )
