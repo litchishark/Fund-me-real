@@ -40,6 +40,7 @@ class FundSnapshot:
     stock_holdings: list[Holding] = field(default_factory=list)
     bond_holdings: list[Holding] = field(default_factory=list)
     sources: list[SourceRecord] = field(default_factory=list)
+    field_sources: dict[str, SourceRecord] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
 
 
