@@ -75,7 +75,7 @@ def _result() -> ComparisonResult:
         errors=["销售服务费采用基金档案披露值"],
         metrics={1: metrics, 3: None},
     )
-    second = FundSnapshot(code="000002", name="示例债券", metrics={})
+    second = FundSnapshot(code="000002", metrics={})
     return ComparisonResult(
         funds=[first, second],
         risk_free_rate=RiskFreeRate(
@@ -113,13 +113,28 @@ def test_build_workbook_preserves_numbers_and_applies_display_formats():
     assert comparison.cell(2, comparison_headers["近3年累计收益"]).value == "数据不足"
     assert comparison.cell(2, comparison_headers["近5年夏普比率"]).value == "数据不足"
     assert comparison.cell(2, comparison_headers["基金规模（亿元）"]).value == 12.3456789
+    assert comparison.cell(2, comparison_headers["成立日期"]).number_format == "yyyy-mm-dd"
+    assert comparison.cell(2, comparison_headers["规模日期"]).number_format == "yyyy-mm-dd"
     assert comparison.freeze_panes == "A2"
     assert comparison.auto_filter.ref == comparison.dimensions
+
+    sparse_base_columns = [
+        header for header in comparison_headers if header not in {"基金代码"}
+        and not header.startswith("近")
+    ]
+    for header in sparse_base_columns:
+        assert comparison.cell(3, comparison_headers[header]).value == "暂无数据"
+    for header in _headers(comparison):
+        if header.startswith("近"):
+            assert comparison.cell(3, comparison_headers[header]).value == "数据不足"
 
     stock = workbook["股票持仓"]
     weight_cell = stock.cell(2, _headers(stock)["占基金净值比例"])
     assert weight_cell.value == 0.06789123
     assert weight_cell.number_format == "0.00%"
+    assert stock.cell(2, _headers(stock)["报告期"]).number_format == "yyyy-mm-dd"
+    source_cell = stock.cell(2, _headers(stock)["数据来源"])
+    assert source_cell.hyperlink.target == "https://example.com/holdings"
     assert stock.freeze_panes == "A2"
 
 
@@ -145,10 +160,26 @@ def test_build_workbook_has_clickable_provenance_and_complete_methodology():
     assert any("2026-06-30" in value for value in values)
     assert any("2026-07-01 09:30:00" in value for value in values)
     assert "缓存" in values
+    source_headers = _headers(source_sheet)
+    assert source_sheet.cell(2, source_headers["数据日期"]).number_format == "yyyy-mm-dd"
+    assert (
+        source_sheet.cell(2, source_headers["抓取时间"]).number_format
+        == "yyyy-mm-dd hh:mm:ss"
+    )
+    assert source_sheet.cell(2, source_headers["缓存状态"]).value == "缓存"
+    assert any(
+        "000001" in value and "近1年" in value and "2025-06-30" in value
+        and "2026-06-30" in value
+        for value in values
+    )
     assert any("累计收益" in value and "期末净值" in value for value in values)
     assert any("最大回撤" in value and "峰值" in value for value in values)
     assert any("年化波动率" in value and "252" in value for value in values)
     assert any("夏普比率" in value and "中债" in value for value in values)
+    assert any(
+        "(1 + 年化无风险利率) ** (1 / 年化交易日数) - 1" in value
+        for value in values
+    )
 
     warnings = [
         "历史业绩不代表未来表现。",
@@ -160,3 +191,23 @@ def test_build_workbook_has_clickable_provenance_and_complete_methodology():
         assert warning in values
 
     assert source_sheet.freeze_panes == "A2"
+
+
+def test_build_workbook_explicitly_states_missing_risk_free_rate():
+    result = _result()
+    result.risk_free_rate = None
+    workbook = load_workbook(BytesIO(build_workbook(result, trading_days=250)))
+    source_sheet = workbook["数据来源与口径"]
+    values = [
+        str(cell.value)
+        for row in source_sheet.iter_rows()
+        for cell in row
+        if cell.value is not None
+    ]
+
+    assert any("无风险利率：暂无数据" in value for value in values)
+    assert any("不以零利率替代" in value for value in values)
+    assert any(
+        "(1 + 年化无风险利率) ** (1 / 年化交易日数) - 1" in value
+        for value in values
+    )

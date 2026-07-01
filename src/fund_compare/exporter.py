@@ -20,6 +20,7 @@ PERIODS = (1, 3, 5)
 PERCENT_FORMAT = "0.00%"
 DATE_FORMAT = "yyyy-mm-dd"
 DATETIME_FORMAT = "yyyy-mm-dd hh:mm:ss"
+NO_DATA = "暂无数据"
 
 COMPARISON_BASE_COLUMNS = (
     "基金代码",
@@ -78,17 +79,17 @@ def _metric_columns() -> list[str]:
 def _fund_row(fund: FundSnapshot) -> dict[str, object]:
     row: dict[str, object] = {
         "基金代码": fund.code,
-        "基金名称": fund.name,
-        "基金类型": fund.fund_type,
-        "成立日期": fund.inception_date,
-        "基金规模（亿元）": fund.scale,
-        "规模日期": fund.scale_date,
-        "管理费": fund.management_fee,
-        "托管费": fund.custody_fee,
-        "销售服务费": fund.sales_service_fee,
-        "申购费": fund.subscription_fee,
-        "赎回费": fund.redemption_fee,
-        "数据异常": "；".join(fund.errors),
+        "基金名称": _or_no_data(fund.name),
+        "基金类型": _or_no_data(fund.fund_type),
+        "成立日期": _or_no_data(fund.inception_date),
+        "基金规模（亿元）": _or_no_data(fund.scale),
+        "规模日期": _or_no_data(fund.scale_date),
+        "管理费": _or_no_data(fund.management_fee),
+        "托管费": _or_no_data(fund.custody_fee),
+        "销售服务费": _or_no_data(fund.sales_service_fee),
+        "申购费": _or_no_data(fund.subscription_fee),
+        "赎回费": _or_no_data(fund.redemption_fee),
+        "数据异常": "；".join(fund.errors) if fund.errors else NO_DATA,
     }
     for years in PERIODS:
         metrics = fund.metrics.get(years)
@@ -96,6 +97,10 @@ def _fund_row(fund: FundSnapshot) -> dict[str, object]:
             value = None if metrics is None else getattr(metrics, attribute)
             row[f"近{years}年{label}"] = "数据不足" if value is None else value
     return row
+
+
+def _or_no_data(value: object | None) -> object:
+    return NO_DATA if value is None else value
 
 
 def _holding_rows(
@@ -186,6 +191,7 @@ def _append_methodology(sheet, result: ComparisonResult, trading_days: int) -> N
         "最大回撤 = 区间净值相对此前峰值的最大跌幅。",
         f"年化波动率 = 日收益率样本标准差 × √{trading_days}；年化交易日数为 {trading_days}。",
         _sharpe_methodology(result, trading_days),
+        *_period_date_methodology(result),
     ]
     for text in methodology:
         row += 1
@@ -205,10 +211,22 @@ def _append_methodology(sheet, result: ComparisonResult, trading_days: int) -> N
         sheet.cell(row, 1, warning)
 
 
+def _period_date_methodology(result: ComparisonResult) -> list[str]:
+    return [
+        (
+            f"基金 {fund.code} 近{years}年实际计算区间："
+            f"{metrics.start_date.isoformat()} 至 {metrics.end_date.isoformat()}。"
+        )
+        for fund in result.funds
+        for years, metrics in fund.metrics.items()
+        if metrics is not None
+    ]
+
+
 def _sharpe_methodology(result: ComparisonResult, trading_days: int) -> str:
     rate = result.risk_free_rate
     if rate is None:
-        rate_text = "无风险利率缺失时夏普比率显示“数据不足”，不以零利率替代"
+        rate_text = "无风险利率：暂无数据；夏普比率显示“数据不足”，不以零利率替代"
     else:
         rate_text = (
             f"无风险利率采用中债1年期国债收益率 {rate.annual_rate:.6%}"
@@ -216,7 +234,9 @@ def _sharpe_methodology(result: ComparisonResult, trading_days: int) -> str:
         )
     return (
         "夏普比率 =（日收益率均值 - 日无风险利率）/ 日收益率标准差 "
-        f"× √{trading_days}；{rate_text}。"
+        f"× √{trading_days}；日无风险利率 = "
+        "(1 + 年化无风险利率) ** (1 / 年化交易日数) - 1；"
+        f"{rate_text}。"
     )
 
 
