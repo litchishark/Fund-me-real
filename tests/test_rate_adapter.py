@@ -58,6 +58,28 @@ def test_parser_extracts_dated_one_year_government_yield_as_annual_decimal():
     assert data_date == date(2025, 1, 2)
 
 
+def test_parser_keeps_table_pairing_and_selects_latest_valid_observation():
+    payload = """
+    <table>
+      <tr><th>2025-01-09(%)</th><th>1年</th></tr>
+      <tr><td>中债商业银行普通债收益率曲线(AAA)</td><td>9.9999</td></tr>
+    </table>
+    <table>
+      <tr><th>2025-01-02(%)</th><th>1年</th></tr>
+      <tr><td>中债国债收益率曲线</td><td>1.2222</td></tr>
+    </table>
+    <table>
+      <tr><th>2025-01-06(%)</th><th>1年</th></tr>
+      <tr><td>中债国债收益率曲线</td><td>1.6666</td></tr>
+    </table>
+    """
+
+    annual_rate, data_date = _parse_one_year_yield(payload)
+
+    assert annual_rate == pytest.approx(0.016666)
+    assert data_date == date(2025, 1, 6)
+
+
 @pytest.mark.parametrize(
     "payload",
     [

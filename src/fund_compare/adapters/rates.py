@@ -31,12 +31,15 @@ class RateUnavailableError(RuntimeError):
 class _TableParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__()
-        self.rows: list[list[str]] = []
+        self.tables: list[list[list[str]]] = []
+        self._table: list[list[str]] | None = None
         self._row: list[str] | None = None
         self._cell_parts: list[str] | None = None
 
     def handle_starttag(self, tag: str, attrs) -> None:
-        if tag == "tr":
+        if tag == "table":
+            self._table = []
+        elif tag == "tr" and self._table is not None:
             self._row = []
         elif tag in {"th", "td"} and self._row is not None:
             self._cell_parts = []
@@ -50,10 +53,13 @@ class _TableParser(HTMLParser):
             text = "".join(self._cell_parts or ())
             self._row.append(" ".join(text.split()))
             self._cell_parts = None
-        elif tag == "tr" and self._row is not None:
-            self.rows.append(self._row)
+        elif tag == "tr" and self._row is not None and self._table is not None:
+            self._table.append(self._row)
             self._row = None
             self._cell_parts = None
+        elif tag == "table" and self._table is not None:
+            self.tables.append(self._table)
+            self._table = None
 
 
 def _parse_one_year_yield(payload: str) -> tuple[float, date]:
@@ -64,34 +70,54 @@ def _parse_one_year_yield(payload: str) -> tuple[float, date]:
     parser = _TableParser()
     parser.feed(payload)
 
-    for header_index, header in enumerate(parser.rows):
-        term_index = next(
-            (
-                index
-                for index, cell in enumerate(header)
-                if re.fullmatch(r"1\s*年", cell)
-            ),
-            None,
-        )
-        data_date = _date_from_cells(header)
-        if term_index is None or data_date is None:
-            continue
-
-        for row in parser.rows[header_index + 1 :]:
-            if not row or row[0].strip() != "中债国债收益率曲线":
+    observations: list[tuple[date, float]] = []
+    for table in parser.tables:
+        for header_index, header in enumerate(table):
+            term_index = _one_year_column(header)
+            data_date = _date_from_cells(header)
+            if term_index is None or data_date is None:
                 continue
-            if term_index >= len(row):
+
+            section_rows = table[header_index + 1 :]
+            next_header = next(
+                (
+                    index
+                    for index, row in enumerate(section_rows)
+                    if _one_year_column(row) is not None
+                    and _date_from_cells(row) is not None
+                ),
+                len(section_rows),
+            )
+            for row in section_rows[:next_header]:
+                if not row or row[0].strip() != "中债国债收益率曲线":
+                    continue
+                if term_index >= len(row):
+                    break
+                try:
+                    percent = float(row[term_index].replace(",", "").strip())
+                except (TypeError, ValueError):
+                    break
+                if math.isfinite(percent):
+                    observations.append((data_date, percent / 100))
                 break
-            try:
-                percent = float(row[term_index].replace(",", "").strip())
-            except (TypeError, ValueError):
-                break
-            if math.isfinite(percent):
-                return percent / 100, data_date
-            break
+
+    if observations:
+        data_date, annual_rate = max(observations, key=lambda item: item[0])
+        return annual_rate, data_date
 
     raise RateUnavailableError(
         "ChinaBond response has no dated one-year government-bond yield"
+    )
+
+
+def _one_year_column(cells: list[str]) -> int | None:
+    return next(
+        (
+            index
+            for index, cell in enumerate(cells)
+            if re.fullmatch(r"1\s*年", cell)
+        ),
+        None,
     )
 
 
