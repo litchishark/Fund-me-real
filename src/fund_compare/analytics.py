@@ -36,7 +36,7 @@ def _normalize_nav(nav: pd.DataFrame) -> pd.DataFrame:
 def calculate_period_metrics(
     nav: pd.DataFrame,
     years: int,
-    annual_risk_free_rate: float,
+    annual_risk_free_rate: float | None,
     trading_days: int = 252,
     as_of=None,
 ) -> PeriodMetrics | None:
@@ -87,6 +87,7 @@ def calculate_period_metrics(
     if (
         daily_std is not None
         and daily_std != 0
+        and annual_risk_free_rate is not None
         and math.isfinite(annual_risk_free_rate)
         and annual_risk_free_rate > -1
     ):
@@ -114,7 +115,7 @@ def calculate_period_metrics(
 
 def calculate_all_periods(
     nav: pd.DataFrame,
-    annual_risk_free_rate: float,
+    annual_risk_free_rate: float | None,
     trading_days: int = 252,
     as_of=None,
 ) -> dict[int, PeriodMetrics | None]:

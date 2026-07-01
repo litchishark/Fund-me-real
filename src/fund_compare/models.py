@@ -1,7 +1,13 @@
+from __future__ import annotations
+
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from typing import TYPE_CHECKING
 
 import pandas as pd
+
+if TYPE_CHECKING:
+    from fund_compare.analytics import PeriodMetrics
 
 
 @dataclass(frozen=True)
@@ -42,6 +48,7 @@ class FundSnapshot:
     sources: list[SourceRecord] = field(default_factory=list)
     field_sources: dict[str, SourceRecord] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
+    metrics: dict[int, PeriodMetrics | None] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

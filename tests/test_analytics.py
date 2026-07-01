@@ -237,3 +237,25 @@ def test_calculate_all_periods_returns_one_three_and_five_year_results():
 
     assert list(results) == [1, 3, 5]
     assert all(results[years] is not None for years in (1, 3, 5))
+
+
+def test_missing_risk_free_rate_calculates_metrics_without_sharpe():
+    dates = pd.date_range("2023-01-01", "2024-01-01", freq="D")
+    nav = pd.DataFrame(
+        {
+            "date": dates,
+            "nav": [
+                100.0 + day * 0.01 + (day % 2) * 0.005
+                for day in range(len(dates))
+            ],
+        }
+    )
+
+    metrics = calculate_period_metrics(
+        nav, years=1, annual_risk_free_rate=None, as_of="2024-01-01"
+    )
+
+    assert metrics is not None
+    assert metrics.cumulative_return > 0
+    assert metrics.annual_volatility is not None
+    assert metrics.sharpe_ratio is None
