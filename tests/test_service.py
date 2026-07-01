@@ -6,6 +6,7 @@ from threading import Barrier, Lock
 import pandas as pd
 import pytest
 
+from fund_compare.analytics import calculate_period_metrics
 from fund_compare.models import FundSnapshot, RiskFreeRate, SourceRecord
 from fund_compare.service import ComparisonService
 
@@ -60,6 +61,15 @@ def test_compare_deduplicates_codes_preserves_order_and_fetches_concurrently(rat
 
     assert [fund.code for fund in result.funds] == ["110022", "000001"]
     assert sorted(fund_adapter.calls) == ["000001", "110022"]
+    assert [fund.name for fund in result.funds] == [
+        "Fund 110022",
+        "Fund 000001",
+    ]
+    assert all(not fund.errors for fund in result.funds)
+    assert all(
+        all(fund.metrics[years] is not None for years in (1, 3, 5))
+        for fund in result.funds
+    )
     assert rate_adapter.calls == 1
 
 
@@ -84,6 +94,26 @@ def test_compare_isolates_a_failed_fund_and_calculates_all_periods(rate):
     assert all(usable.metrics[years] is not None for years in (1, 3, 5))
     assert all(
         usable.metrics[years].sharpe_ratio is not None for years in (1, 3, 5)
+    )
+    expected = calculate_period_metrics(
+        usable.nav,
+        years=1,
+        annual_risk_free_rate=rate.annual_rate,
+        trading_days=250,
+    )
+    default_days = calculate_period_metrics(
+        usable.nav,
+        years=1,
+        annual_risk_free_rate=rate.annual_rate,
+        trading_days=252,
+    )
+    assert expected is not None
+    assert default_days is not None
+    assert usable.metrics[1].annual_volatility == pytest.approx(
+        expected.annual_volatility
+    )
+    assert usable.metrics[1].annual_volatility != pytest.approx(
+        default_days.annual_volatility
     )
 
 
