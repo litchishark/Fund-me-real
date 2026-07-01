@@ -1,0 +1,175 @@
+from datetime import date, datetime
+
+import pandas as pd
+import pytest
+
+from fund_compare.adapters.funds import AkshareFundAdapter
+from fund_compare.sources import eastmoney_urls
+
+
+NOW = datetime(2025, 1, 2, 10, 30)
+
+
+class FakeAkshare:
+    def __init__(self, *, bond_error: Exception | None = None):
+        self.bond_error = bond_error
+        self.symbols: list[str] = []
+
+    def fund_individual_basic_info_xq(self, symbol: str) -> pd.DataFrame:
+        self.symbols.append(symbol)
+        return pd.DataFrame(
+            {
+                "item": ["基金简称", "基金类型", "成立时间", "资产规模", "规模日期"],
+                "value": [
+                    "示例成长混合C",
+                    "混合型-偏股",
+                    "2020-03-04",
+                    "12.50亿元",
+                    "2024-09-30",
+                ],
+            }
+        )
+
+    def fund_fee_em(self, symbol: str, indicator: str) -> pd.DataFrame:
+        self.symbols.append(symbol)
+        if indicator == "运作费用":
+            return pd.DataFrame(
+                {
+                    "费用类型": ["管理费率", "托管费率", "销售服务费率"],
+                    "年费率": ["1.20%", "0.20%", "0.40%"],
+                }
+            )
+        if indicator == "申购费率":
+            return pd.DataFrame(
+                {
+                    "申购金额": ["小于100万元", "100万元及以上"],
+                    "标准费率": ["1.50%", "每笔1000元"],
+                }
+            )
+        if indicator == "赎回费率":
+            return pd.DataFrame(
+                {
+                    "持有期限": ["少于7日", "7日及以上"],
+                    "标准费率": ["1.50%", "0.00%"],
+                }
+            )
+        raise AssertionError(f"unexpected fee indicator: {indicator}")
+
+    def fund_open_fund_info_em(
+        self, symbol: str, indicator: str
+    ) -> pd.DataFrame:
+        self.symbols.append(symbol)
+        assert indicator == "单位净值走势"
+        return pd.DataFrame(
+            {
+                "净值日期": ["2025-01-01", "bad-date", "2024-12-31"],
+                "单位净值": ["1.23", "9.99", "1.20"],
+                "日增长率": ["2.50%", "1.00%", "-0.50%"],
+            }
+        )
+
+    def fund_portfolio_hold_em(self, symbol: str, date: str) -> pd.DataFrame:
+        self.symbols.append(symbol)
+        assert date == "2025"
+        return pd.DataFrame(
+            {
+                "股票代码": ["600519"],
+                "股票名称": ["贵州茅台"],
+                "占净值比例": ["8.25%"],
+                "季度": ["2024年4季度股票投资明细"],
+            }
+        )
+
+    def fund_portfolio_bond_hold_em(
+        self, symbol: str, date: str
+    ) -> pd.DataFrame:
+        self.symbols.append(symbol)
+        assert date == "2025"
+        if self.bond_error is not None:
+            raise self.bond_error
+        return pd.DataFrame(
+            {
+                "债券代码": ["019547"],
+                "债券名称": ["16国债19"],
+                "占净值比例": [3.5],
+                "季度": ["2024年4季度债券投资明细"],
+            }
+        )
+
+
+def test_eastmoney_urls_are_human_facing_and_preserve_share_code():
+    assert eastmoney_urls("012345") == {
+        "overview": "https://fundf10.eastmoney.com/jbgk_012345.html",
+        "fees": "https://fundf10.eastmoney.com/jjfl_012345.html",
+        "nav": "https://fundf10.eastmoney.com/jjjz_012345.html",
+        "holdings": "https://fundf10.eastmoney.com/ccmx_012345.html",
+        "akshare_docs": "https://akshare.akfamily.xyz/data/fund/fund_public.html",
+    }
+
+
+def test_fetch_normalizes_all_successful_fund_categories_with_provenance():
+    client = FakeAkshare()
+
+    result = AkshareFundAdapter(client, clock=lambda: NOW).fetch("012345")
+
+    assert result.code == "012345"
+    assert result.name == "示例成长混合C"
+    assert result.fund_type == "混合型-偏股"
+    assert result.inception_date == date(2020, 3, 4)
+    assert result.scale == pytest.approx(12.5)
+    assert result.scale_date == date(2024, 9, 30)
+    assert result.management_fee == "1.20%"
+    assert result.custody_fee == "0.20%"
+    assert result.sales_service_fee == "0.40%"
+    assert result.subscription_fee == "小于100万元：1.50%；100万元及以上：每笔1000元"
+    assert result.redemption_fee == "少于7日：1.50%；7日及以上：0.00%"
+    assert result.nav["date"].tolist() == [
+        pd.Timestamp("2024-12-31"),
+        pd.Timestamp("2025-01-01"),
+    ]
+    assert result.nav["nav"].tolist() == pytest.approx([1.2, 1.23])
+    assert result.nav["daily_return"].tolist() == pytest.approx([-0.005, 0.025])
+    assert [(item.asset_type, item.code, item.name) for item in result.stock_holdings] == [
+        ("stock", "600519", "贵州茅台")
+    ]
+    assert result.stock_holdings[0].weight == pytest.approx(0.0825)
+    assert result.stock_holdings[0].report_period == date(2024, 12, 31)
+    assert [(item.asset_type, item.code, item.name) for item in result.bond_holdings] == [
+        ("bond", "019547", "16国债19")
+    ]
+    assert result.bond_holdings[0].weight == pytest.approx(0.035)
+    assert result.bond_holdings[0].report_period == date(2024, 12, 31)
+    assert result.errors == []
+    assert set(result.field_sources) == {
+        "name",
+        "fund_type",
+        "inception_date",
+        "scale",
+        "scale_date",
+        "management_fee",
+        "custody_fee",
+        "sales_service_fee",
+        "subscription_fee",
+        "redemption_fee",
+        "nav",
+        "stock_holdings",
+        "bond_holdings",
+    }
+    assert all(source.fetched_at == NOW for source in result.sources)
+    assert result.field_sources["name"].url.endswith("jbgk_012345.html")
+    assert result.field_sources["management_fee"].url.endswith("jjfl_012345.html")
+    assert result.field_sources["nav"].data_date == date(2025, 1, 1)
+    assert result.field_sources["stock_holdings"] is result.stock_holdings[0].source
+    assert client.symbols and set(client.symbols) == {"012345"}
+
+
+def test_bond_endpoint_failure_keeps_other_fetched_categories():
+    client = FakeAkshare(bond_error=TimeoutError("接口超时"))
+
+    result = AkshareFundAdapter(client, clock=lambda: NOW).fetch("012345")
+
+    assert result.name == "示例成长混合C"
+    assert result.stock_holdings
+    assert result.bond_holdings == []
+    assert "bond_holdings" not in result.field_sources
+    assert result.errors == ["债券持仓：接口超时"]

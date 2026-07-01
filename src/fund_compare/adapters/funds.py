@@ -1,0 +1,328 @@
+import re
+from collections.abc import Callable
+from datetime import date, datetime
+from typing import Any
+
+import pandas as pd
+
+from fund_compare.models import FundSnapshot, Holding, SourceRecord
+from fund_compare.sources import eastmoney_urls
+
+
+class AkshareFundAdapter:
+    """Normalize AKShare public-fund endpoints into a FundSnapshot."""
+
+    def __init__(self, client: Any, clock: Callable[[], datetime]):
+        self._client = client
+        self._clock = clock
+
+    def fetch(self, code: str) -> FundSnapshot:
+        snapshot = FundSnapshot(code=code)
+        fetched_at = self._clock()
+        urls = eastmoney_urls(code)
+        loaders = (
+            ("基本信息", self._fetch_overview),
+            ("运作费用", self._fetch_operation_fees),
+            ("申购费率", self._fetch_subscription_fee),
+            ("赎回费率", self._fetch_redemption_fee),
+            ("净值走势", self._fetch_nav),
+            ("股票持仓", self._fetch_stock_holdings),
+            ("债券持仓", self._fetch_bond_holdings),
+        )
+        for error_label, loader in loaders:
+            try:
+                loader(snapshot, code, fetched_at, urls)
+            except Exception as exc:
+                snapshot.errors.append(f"{error_label}：{exc}")
+        return snapshot
+
+    def _fetch_overview(
+        self,
+        snapshot: FundSnapshot,
+        code: str,
+        fetched_at: datetime,
+        urls: dict[str, str],
+    ) -> None:
+        frame = self._client.fund_individual_basic_info_xq(symbol=code)
+        values = dict(zip(frame["item"], frame["value"], strict=False))
+        snapshot.name = _text_or_none(values.get("基金简称"))
+        snapshot.fund_type = _text_or_none(values.get("基金类型"))
+        snapshot.inception_date = _parse_date(values.get("成立时间"))
+        snapshot.scale = _parse_scale(values.get("资产规模"))
+        snapshot.scale_date = _parse_date(values.get("规模日期"))
+
+        fields = {
+            "name": snapshot.name,
+            "fund_type": snapshot.fund_type,
+            "inception_date": snapshot.inception_date,
+            "scale": snapshot.scale,
+            "scale_date": snapshot.scale_date,
+        }
+        data_date = snapshot.scale_date or fetched_at.date()
+        self._record_source(
+            snapshot,
+            "基金基本信息",
+            urls["overview"],
+            data_date,
+            fetched_at,
+            [field for field, value in fields.items() if value is not None],
+        )
+
+    def _fetch_operation_fees(
+        self,
+        snapshot: FundSnapshot,
+        code: str,
+        fetched_at: datetime,
+        urls: dict[str, str],
+    ) -> None:
+        frame = self._client.fund_fee_em(symbol=code, indicator="运作费用")
+        fees = dict(zip(frame["费用类型"], frame["年费率"], strict=False))
+        snapshot.management_fee = _text_or_none(fees.get("管理费率"))
+        snapshot.custody_fee = _text_or_none(fees.get("托管费率"))
+        snapshot.sales_service_fee = _text_or_none(fees.get("销售服务费率"))
+        fields = {
+            "management_fee": snapshot.management_fee,
+            "custody_fee": snapshot.custody_fee,
+            "sales_service_fee": snapshot.sales_service_fee,
+        }
+        self._record_source(
+            snapshot,
+            "基金运作费用",
+            urls["fees"],
+            fetched_at.date(),
+            fetched_at,
+            [field for field, value in fields.items() if value is not None],
+        )
+
+    def _fetch_subscription_fee(
+        self,
+        snapshot: FundSnapshot,
+        code: str,
+        fetched_at: datetime,
+        urls: dict[str, str],
+    ) -> None:
+        frame = self._client.fund_fee_em(symbol=code, indicator="申购费率")
+        snapshot.subscription_fee = _format_fee_tiers(
+            frame, "申购金额", "标准费率"
+        )
+        if snapshot.subscription_fee is not None:
+            self._record_source(
+                snapshot,
+                "基金申购费率",
+                urls["fees"],
+                fetched_at.date(),
+                fetched_at,
+                ["subscription_fee"],
+            )
+
+    def _fetch_redemption_fee(
+        self,
+        snapshot: FundSnapshot,
+        code: str,
+        fetched_at: datetime,
+        urls: dict[str, str],
+    ) -> None:
+        frame = self._client.fund_fee_em(symbol=code, indicator="赎回费率")
+        snapshot.redemption_fee = _format_fee_tiers(
+            frame, "持有期限", "标准费率"
+        )
+        if snapshot.redemption_fee is not None:
+            self._record_source(
+                snapshot,
+                "基金赎回费率",
+                urls["fees"],
+                fetched_at.date(),
+                fetched_at,
+                ["redemption_fee"],
+            )
+
+    def _fetch_nav(
+        self,
+        snapshot: FundSnapshot,
+        code: str,
+        fetched_at: datetime,
+        urls: dict[str, str],
+    ) -> None:
+        frame = self._client.fund_open_fund_info_em(
+            symbol=code, indicator="单位净值走势"
+        )
+        normalized = pd.DataFrame(
+            {
+                "date": pd.to_datetime(frame["净值日期"], errors="coerce"),
+                "nav": pd.to_numeric(frame["单位净值"], errors="coerce"),
+                "daily_return": frame["日增长率"].map(_parse_percentage),
+            }
+        )
+        normalized = (
+            normalized.dropna(subset=["date"])
+            .sort_values("date")
+            .reset_index(drop=True)
+        )
+        snapshot.nav = normalized
+        if not normalized.empty:
+            data_date = normalized["date"].max().date()
+            self._record_source(
+                snapshot,
+                "基金单位净值走势",
+                urls["nav"],
+                data_date,
+                fetched_at,
+                ["nav"],
+            )
+
+    def _fetch_stock_holdings(
+        self,
+        snapshot: FundSnapshot,
+        code: str,
+        fetched_at: datetime,
+        urls: dict[str, str],
+    ) -> None:
+        frame = self._client.fund_portfolio_hold_em(
+            symbol=code, date=str(fetched_at.year)
+        )
+        snapshot.stock_holdings = self._normalize_holdings(
+            frame,
+            asset_type="stock",
+            code_column="股票代码",
+            name_column="股票名称",
+            fetched_at=fetched_at,
+            source_url=urls["holdings"],
+        )
+        if snapshot.stock_holdings:
+            source = snapshot.stock_holdings[0].source
+            snapshot.sources.append(source)
+            snapshot.field_sources["stock_holdings"] = source
+
+    def _fetch_bond_holdings(
+        self,
+        snapshot: FundSnapshot,
+        code: str,
+        fetched_at: datetime,
+        urls: dict[str, str],
+    ) -> None:
+        frame = self._client.fund_portfolio_bond_hold_em(
+            symbol=code, date=str(fetched_at.year)
+        )
+        snapshot.bond_holdings = self._normalize_holdings(
+            frame,
+            asset_type="bond",
+            code_column="债券代码",
+            name_column="债券名称",
+            fetched_at=fetched_at,
+            source_url=urls["holdings"],
+        )
+        if snapshot.bond_holdings:
+            source = snapshot.bond_holdings[0].source
+            snapshot.sources.append(source)
+            snapshot.field_sources["bond_holdings"] = source
+
+    @staticmethod
+    def _normalize_holdings(
+        frame: pd.DataFrame,
+        *,
+        asset_type: str,
+        code_column: str,
+        name_column: str,
+        fetched_at: datetime,
+        source_url: str,
+    ) -> list[Holding]:
+        parsed_rows: list[tuple[pd.Series, date]] = []
+        for _, row in frame.iterrows():
+            report_period = _parse_report_period(row.get("季度"))
+            if report_period is not None:
+                parsed_rows.append((row, report_period))
+        if not parsed_rows:
+            return []
+
+        data_date = max(report_period for _, report_period in parsed_rows)
+        source = SourceRecord(
+            label=f"{'股票' if asset_type == 'stock' else '债券'}持仓",
+            url=source_url,
+            data_date=data_date,
+            fetched_at=fetched_at,
+        )
+        return [
+            Holding(
+                asset_type=asset_type,
+                code=str(row[code_column]),
+                name=str(row[name_column]),
+                weight=_parse_percentage(row.get("占净值比例")),
+                report_period=report_period,
+                source=source,
+            )
+            for row, report_period in parsed_rows
+        ]
+
+    @staticmethod
+    def _record_source(
+        snapshot: FundSnapshot,
+        label: str,
+        url: str,
+        data_date: date,
+        fetched_at: datetime,
+        fields: list[str],
+    ) -> None:
+        if not fields:
+            return
+        source = SourceRecord(
+            label=label,
+            url=url,
+            data_date=data_date,
+            fetched_at=fetched_at,
+        )
+        snapshot.sources.append(source)
+        for field in fields:
+            snapshot.field_sources[field] = source
+
+
+def _text_or_none(value: Any) -> str | None:
+    if value is None or pd.isna(value):
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _parse_date(value: Any) -> date | None:
+    parsed = pd.to_datetime(value, errors="coerce")
+    return None if pd.isna(parsed) else parsed.date()
+
+
+def _parse_scale(value: Any) -> float | None:
+    text = _text_or_none(value)
+    if text is None:
+        return None
+    match = re.search(r"-?\d+(?:\.\d+)?", text.replace(",", ""))
+    return float(match.group()) if match else None
+
+
+def _parse_percentage(value: Any) -> float:
+    if value is None or pd.isna(value):
+        return float("nan")
+    text = str(value).strip().removesuffix("%")
+    return float(text) / 100
+
+
+def _format_fee_tiers(
+    frame: pd.DataFrame, condition_column: str, fee_column: str
+) -> str | None:
+    tiers = [
+        f"{condition}：{fee}"
+        for condition, fee in zip(
+            frame[condition_column], frame[fee_column], strict=False
+        )
+        if not pd.isna(condition) and not pd.isna(fee)
+    ]
+    return "；".join(tiers) or None
+
+
+def _parse_report_period(value: Any) -> date | None:
+    text = _text_or_none(value)
+    if text is None:
+        return None
+    match = re.search(r"(\d{4})年([1-4])季度", text)
+    if match is None:
+        return None
+    year, quarter = map(int, match.groups())
+    month = quarter * 3
+    day = 31 if month in (3, 12) else 30
+    return date(year, month, day)
