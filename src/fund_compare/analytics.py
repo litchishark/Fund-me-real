@@ -12,7 +12,7 @@ class PeriodMetrics:
     end_date: date
     cumulative_return: float
     max_drawdown: float
-    annual_volatility: float
+    annual_volatility: float | None
     sharpe_ratio: float | None
 
 
@@ -65,23 +65,28 @@ def calculate_period_metrics(
         return None
 
     daily = available["nav"].pct_change().dropna()
-    if len(daily) < 2 or not daily.map(math.isfinite).all():
+    if daily.empty or not daily.map(math.isfinite).all():
         return None
 
     cumulative_return = available["nav"].iloc[-1] / available["nav"].iloc[0] - 1
     drawdown = available["nav"] / available["nav"].cummax() - 1
-    daily_std = daily.std(ddof=1)
-    annual_volatility = daily_std * math.sqrt(trading_days)
     max_drawdown = drawdown.min()
-    if not all(
-        math.isfinite(value)
-        for value in (cumulative_return, max_drawdown, daily_std, annual_volatility)
-    ):
+    if not all(math.isfinite(value) for value in (cumulative_return, max_drawdown)):
         return None
+
+    daily_std = None
+    annual_volatility = None
+    if len(daily) >= 2:
+        daily_std = daily.std(ddof=1)
+        calculated_volatility = daily_std * math.sqrt(trading_days)
+        if not all(math.isfinite(value) for value in (daily_std, calculated_volatility)):
+            return None
+        annual_volatility = calculated_volatility
 
     sharpe_ratio = None
     if (
-        daily_std != 0
+        daily_std is not None
+        and daily_std != 0
         and math.isfinite(annual_risk_free_rate)
         and annual_risk_free_rate > -1
     ):
@@ -100,7 +105,9 @@ def calculate_period_metrics(
         end_date=available["date"].iloc[-1].date(),
         cumulative_return=float(cumulative_return),
         max_drawdown=float(max_drawdown),
-        annual_volatility=float(annual_volatility),
+        annual_volatility=(
+            None if annual_volatility is None else float(annual_volatility)
+        ),
         sharpe_ratio=None if sharpe_ratio is None else float(sharpe_ratio),
     )
 

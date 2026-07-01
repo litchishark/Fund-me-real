@@ -51,6 +51,25 @@ def test_zero_volatility_returns_no_sharpe_ratio():
     assert metrics.sharpe_ratio is None
 
 
+def test_one_daily_return_keeps_period_metrics_with_no_sharpe_ratio():
+    nav = pd.DataFrame(
+        {
+            "date": pd.to_datetime(["2023-01-01", "2024-01-01"]),
+            "nav": [100.0, 110.0],
+        }
+    )
+
+    metrics = calculate_period_metrics(
+        nav, years=1, annual_risk_free_rate=0.0, as_of="2024-01-01"
+    )
+
+    assert metrics is not None
+    assert metrics.cumulative_return == pytest.approx(0.10)
+    assert metrics.max_drawdown == pytest.approx(0.0)
+    assert metrics.annual_volatility is None
+    assert metrics.sharpe_ratio is None
+
+
 def test_returns_none_when_first_nav_after_target_is_more_than_seven_days_late():
     nav = pd.DataFrame(
         {
