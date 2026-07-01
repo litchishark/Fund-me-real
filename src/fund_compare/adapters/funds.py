@@ -226,22 +226,25 @@ class AkshareFundAdapter:
         fetched_at: datetime,
         source_url: str,
     ) -> list[Holding]:
-        parsed_rows: list[tuple[pd.Series, date, float]] = []
+        period_rows: list[tuple[pd.Series, date]] = []
         for _, row in frame.iterrows():
             report_period = _parse_report_period(row.get("季度"))
-            weight = _parse_percentage(row.get("占净值比例"))
-            if report_period is not None and weight is not None:
-                parsed_rows.append((row, report_period, weight))
-        if not parsed_rows:
+            if report_period is not None:
+                period_rows.append((row, report_period))
+        if not period_rows:
             return []
 
-        data_date = max(report_period for _, report_period, _ in parsed_rows)
+        data_date = max(report_period for _, report_period in period_rows)
+        parsed_rows = [
+            (row, report_period, weight)
+            for row, report_period in period_rows
+            if report_period == data_date
+            if (weight := _parse_percentage(row.get("占净值比例"))) is not None
+        ]
+        if not parsed_rows:
+            raise ValueError("最新报告期无有效权重")
         selected_rows = sorted(
-            (
-                row
-                for row in parsed_rows
-                if row[1] == data_date
-            ),
+            parsed_rows,
             key=lambda row: row[2],
             reverse=True,
         )[:10]

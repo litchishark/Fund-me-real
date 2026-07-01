@@ -306,3 +306,29 @@ def test_malformed_holding_weight_skips_only_that_row():
     )
     assert "stock_holdings" in result.field_sources
     assert not any(error.startswith("股票持仓：") for error in result.errors)
+
+
+class InvalidLatestHoldingsAkshare(FakeAkshare):
+    def fund_portfolio_hold_em(self, symbol: str, date: str) -> pd.DataFrame:
+        return pd.DataFrame(
+            {
+                "股票代码": ["OLDER", "LATEST-1", "LATEST-2"],
+                "股票名称": ["旧报告期", "最新一", "最新二"],
+                "占净值比例": ["9.00%", "--", "--"],
+                "季度": [
+                    "2024年3季度股票投资明细",
+                    "2024年4季度股票投资明细",
+                    "2024年4季度股票投资明细",
+                ],
+            }
+        )
+
+
+def test_invalid_latest_holding_weights_do_not_fall_back_to_older_period():
+    result = AkshareFundAdapter(
+        InvalidLatestHoldingsAkshare(), clock=lambda: NOW
+    ).fetch("012345")
+
+    assert result.stock_holdings == []
+    assert "stock_holdings" not in result.field_sources
+    assert "股票持仓：最新报告期无有效权重" in result.errors
