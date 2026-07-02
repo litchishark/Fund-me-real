@@ -332,3 +332,83 @@ def test_invalid_latest_holding_weights_do_not_fall_back_to_older_period():
     assert result.stock_holdings == []
     assert "stock_holdings" not in result.field_sources
     assert "股票持仓：最新报告期无有效权重" in result.errors
+
+
+class CurrentAkshareContract(FakeAkshare):
+    def fund_individual_basic_info_xq(self, symbol: str) -> pd.DataFrame:
+        return pd.DataFrame(
+            {
+                "item": ["基金名称", "基金类型", "成立时间", "最新规模"],
+                "value": [
+                    "示例当前契约基金",
+                    "混合型",
+                    "2024-06-25",
+                    "12.50亿元（2026-03-31）",
+                ],
+            }
+        )
+
+    def fund_fee_em(self, symbol: str, indicator: str) -> pd.DataFrame:
+        if indicator == "运作费用":
+            return pd.DataFrame(
+                [
+                    [
+                        "管理费率",
+                        "1.20%",
+                        "托管费率",
+                        "0.20%",
+                        "销售服务费率",
+                        "0.40%",
+                    ]
+                ]
+            )
+        if indicator == "申购费率（前端）":
+            return pd.DataFrame(
+                {
+                    "适用金额": ["小于100万元"],
+                    "原费率|天天基金优惠费率": ["1.50%|0.15%"],
+                }
+            )
+        if indicator == "赎回费率":
+            return pd.DataFrame(
+                {
+                    "适用期限": ["少于7日"],
+                    "赎回费率": ["1.50%"],
+                }
+            )
+        raise AssertionError(f"unexpected fee indicator: {indicator}")
+
+
+def test_current_akshare_overview_and_fee_contract_is_normalized():
+    result = AkshareFundAdapter(
+        CurrentAkshareContract(), clock=lambda: NOW
+    ).fetch("012345")
+
+    assert result.name == "示例当前契约基金"
+    assert result.scale == pytest.approx(12.5)
+    assert result.scale_date == date(2026, 3, 31)
+    assert result.management_fee == "1.20%"
+    assert result.custody_fee == "0.20%"
+    assert result.sales_service_fee == "0.40%"
+    assert result.subscription_fee == "小于100万元：1.50%"
+    assert result.redemption_fee == "少于7日：1.50%"
+    assert not any(
+        error.startswith(("基本信息：", "运作费用：", "申购费率：", "赎回费率："))
+        for error in result.errors
+    )
+
+
+class CurrentNoSubscriptionFeeAkshare(CurrentAkshareContract):
+    def fund_fee_em(self, symbol: str, indicator: str) -> pd.DataFrame:
+        if indicator == "申购费率（前端）":
+            return pd.DataFrame()
+        return super().fund_fee_em(symbol, indicator)
+
+
+def test_empty_current_subscription_table_means_fee_is_unavailable():
+    result = AkshareFundAdapter(
+        CurrentNoSubscriptionFeeAkshare(), clock=lambda: NOW
+    ).fetch("012345")
+
+    assert result.subscription_fee is None
+    assert not any(error.startswith("申购费率：") for error in result.errors)

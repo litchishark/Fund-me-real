@@ -45,11 +45,16 @@ class AkshareFundAdapter:
     ) -> None:
         frame = self._client.fund_individual_basic_info_xq(symbol=code)
         values = dict(zip(frame["item"], frame["value"], strict=False))
-        snapshot.name = _text_or_none(values.get("基金简称"))
+        snapshot.name = _text_or_none(
+            values.get("基金简称", values.get("基金名称"))
+        )
         snapshot.fund_type = _text_or_none(values.get("基金类型"))
         snapshot.inception_date = _parse_date(values.get("成立时间"))
-        snapshot.scale = _parse_scale(values.get("资产规模"))
+        scale_value = values.get("资产规模", values.get("最新规模"))
+        snapshot.scale = _parse_scale(scale_value)
         snapshot.scale_date = _parse_date(values.get("规模日期"))
+        if snapshot.scale_date is None:
+            snapshot.scale_date = _parse_embedded_date(scale_value)
 
         fields = {
             "name": snapshot.name,
@@ -76,7 +81,7 @@ class AkshareFundAdapter:
         urls: dict[str, str],
     ) -> None:
         frame = self._client.fund_fee_em(symbol=code, indicator="运作费用")
-        fees = dict(zip(frame["费用类型"], frame["年费率"], strict=False))
+        fees = _operation_fees(frame)
         snapshot.management_fee = _text_or_none(fees.get("管理费率"))
         snapshot.custody_fee = _text_or_none(fees.get("托管费率"))
         snapshot.sales_service_fee = _text_or_none(fees.get("销售服务费率"))
@@ -101,9 +106,16 @@ class AkshareFundAdapter:
         fetched_at: datetime,
         urls: dict[str, str],
     ) -> None:
-        frame = self._client.fund_fee_em(symbol=code, indicator="申购费率")
+        try:
+            frame = self._client.fund_fee_em(
+                symbol=code, indicator="申购费率（前端）"
+            )
+        except (AssertionError, KeyError):
+            frame = self._client.fund_fee_em(symbol=code, indicator="申购费率")
         snapshot.subscription_fee = _format_fee_tiers(
-            frame, "申购金额", "标准费率"
+            frame,
+            ("申购金额", "适用金额"),
+            ("标准费率", "原费率", "费率", "原费率|天天基金优惠费率"),
         )
         if snapshot.subscription_fee is not None:
             self._record_source(
@@ -124,7 +136,9 @@ class AkshareFundAdapter:
     ) -> None:
         frame = self._client.fund_fee_em(symbol=code, indicator="赎回费率")
         snapshot.redemption_fee = _format_fee_tiers(
-            frame, "持有期限", "标准费率"
+            frame,
+            ("持有期限", "适用期限"),
+            ("标准费率", "赎回费率", "费率", "原费率"),
         )
         if snapshot.redemption_fee is not None:
             self._record_source(
@@ -308,6 +322,14 @@ def _parse_scale(value: Any) -> float | None:
     return float(match.group()) if match else None
 
 
+def _parse_embedded_date(value: Any) -> date | None:
+    text = _text_or_none(value)
+    if text is None:
+        return None
+    match = re.search(r"\d{4}-\d{1,2}-\d{1,2}", text)
+    return None if match is None else _parse_date(match.group())
+
+
 def _parse_percentage(value: Any) -> float | None:
     if value is None or pd.isna(value):
         return None
@@ -316,11 +338,47 @@ def _parse_percentage(value: Any) -> float | None:
     return None if pd.isna(parsed) else float(parsed) / 100
 
 
+def _operation_fees(frame: pd.DataFrame) -> dict[str, Any]:
+    if {"费用类型", "年费率"}.issubset(frame.columns):
+        return dict(zip(frame["费用类型"], frame["年费率"], strict=False))
+
+    fees: dict[str, Any] = {}
+    for row in frame.itertuples(index=False, name=None):
+        for index in range(0, len(row) - 1, 2):
+            label = _text_or_none(row[index])
+            if label is not None:
+                fees[label] = row[index + 1]
+    return fees
+
+
+def _first_column(frame: pd.DataFrame, candidates: tuple[str, ...]) -> str:
+    for candidate in candidates:
+        if candidate in frame.columns:
+            return candidate
+    raise KeyError(candidates[0])
+
+
+def _standard_fee(value: Any) -> Any:
+    if isinstance(value, str) and "|" in value:
+        return value.split("|", 1)[0].strip()
+    return value
+
+
 def _format_fee_tiers(
-    frame: pd.DataFrame, condition_column: str, fee_column: str
+    frame: pd.DataFrame,
+    condition_columns: str | tuple[str, ...],
+    fee_columns: str | tuple[str, ...],
 ) -> str | None:
+    if frame.empty:
+        return None
+    if isinstance(condition_columns, str):
+        condition_columns = (condition_columns,)
+    if isinstance(fee_columns, str):
+        fee_columns = (fee_columns,)
+    condition_column = _first_column(frame, condition_columns)
+    fee_column = _first_column(frame, fee_columns)
     tiers = [
-        f"{condition}：{fee}"
+        f"{condition}：{_standard_fee(fee)}"
         for condition, fee in zip(
             frame[condition_column], frame[fee_column], strict=False
         )
