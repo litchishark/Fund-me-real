@@ -157,6 +157,8 @@ def test_build_workbook_has_clickable_provenance_and_complete_methodology():
     urls = {cell.hyperlink.target for cell in link_cells}
     assert "https://example.com/overview" in urls
     assert "https://example.com/rate" in urls
+    assert "https://akshare.akfamily.xyz/data/fund/fund_public.html" in urls
+    assert any("AKShare" in value and "接口文档" in value for value in values)
     assert any("2026-06-30" in value for value in values)
     assert any("2026-07-01 09:30:00" in value for value in values)
     assert "缓存" in values

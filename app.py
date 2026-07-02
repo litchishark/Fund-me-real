@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import copy
+import threading
+import uuid
+from dataclasses import replace
 from datetime import date, datetime
 from typing import Iterable
 
@@ -23,6 +27,9 @@ RISK_WARNINGS = (
     "不同来源的数据更新时间可能不同。",
     "本工具仅作数据整理和风险信息展示，不构成投资建议。",
 )
+AKSHARE_DOCS_URL = "https://akshare.akfamily.xyz/data/fund/fund_public.html"
+_CACHE_TOKEN_LOCK = threading.Lock()
+_SEEN_CACHE_TOKENS: set[str] = set()
 
 
 def create_fund_adapter():
@@ -38,15 +45,71 @@ def create_rate_adapter():
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
+def _load_comparison_data_cached(
+    codes: tuple[str, ...],
+    trading_days: int,
+    refresh_nonce: int,
+) -> tuple[str, ComparisonResult]:
+    """Load one serializable comparison result keyed by inputs and refresh nonce."""
+    del refresh_nonce
+    service = ComparisonService(create_fund_adapter(), create_rate_adapter())
+    return uuid.uuid4().hex, service.compare(list(codes), trading_days=trading_days)
+
+
+def _with_cache_provenance(
+    result: ComparisonResult, *, cached: bool
+) -> ComparisonResult:
+    result = copy.deepcopy(result)
+    replacements: dict[SourceRecord, SourceRecord] = {}
+
+    def source_with_status(source: SourceRecord) -> SourceRecord:
+        if source not in replacements:
+            replacements[source] = replace(source, cached=cached)
+        return replacements[source]
+
+    for fund in result.funds:
+        fund.sources = [source_with_status(source) for source in fund.sources]
+        fund.field_sources = {
+            field: source_with_status(source)
+            for field, source in fund.field_sources.items()
+        }
+        fund.stock_holdings = [
+            replace(holding, source=source_with_status(holding.source))
+            for holding in fund.stock_holdings
+        ]
+        fund.bond_holdings = [
+            replace(holding, source=source_with_status(holding.source))
+            for holding in fund.bond_holdings
+        ]
+    if result.risk_free_rate is not None:
+        result.risk_free_rate = replace(
+            result.risk_free_rate,
+            source=source_with_status(result.risk_free_rate.source),
+        )
+    return result
+
+
 def load_comparison_data(
     codes: tuple[str, ...],
     trading_days: int,
     refresh_nonce: int,
 ) -> ComparisonResult:
-    """Load one serializable comparison result keyed by inputs and refresh nonce."""
-    del refresh_nonce
-    service = ComparisonService(create_fund_adapter(), create_rate_adapter())
-    return service.compare(list(codes), trading_days=trading_days)
+    token, result = _load_comparison_data_cached(
+        codes, trading_days, refresh_nonce
+    )
+    with _CACHE_TOKEN_LOCK:
+        cached = token in _SEEN_CACHE_TOKENS
+        _SEEN_CACHE_TOKENS.add(token)
+    return _with_cache_provenance(result, cached=cached)
+
+
+def _clear_comparison_cache() -> None:
+    _load_comparison_data_cached.clear()
+    with _CACHE_TOKEN_LOCK:
+        _SEEN_CACHE_TOKENS.clear()
+
+
+load_comparison_data.clear = _clear_comparison_cache
 
 
 def _value(value: object | None) -> object:
@@ -139,6 +202,7 @@ def _render_header() -> None:
         "把基金资料、区间指标、披露持仓与原始出处放在同一张研究底稿中。",
         help="页面只整理公开数据与计算结果，不生成排序或操作意见。",
     )
+    st.markdown(f"[AKShare 公募基金接口文档]({AKSHARE_DOCS_URL})")
 
 
 def _render_rate(result: ComparisonResult, trading_days: int) -> None:
@@ -251,7 +315,7 @@ def _apply_style() -> None:
             --ink: #17212B;
             --paper: #F7F9FB;
             --blue: #1F6FEB;
-            --cyan: #2AA6B8;
+            --cyan: #0B6674;
             --amber: #B7791F;
             --rule: #D8E0E8;
         }
@@ -280,7 +344,7 @@ def _apply_style() -> None:
         }
         a { color: var(--blue); text-underline-offset: 2px; }
         :is(button, a, input, textarea):focus-visible {
-            outline: 3px solid rgba(42,166,184,.42) !important;
+            outline: 3px solid #0B6674 !important;
             outline-offset: 2px;
         }
         [data-testid="stAlert"] { border-radius: 2px; }

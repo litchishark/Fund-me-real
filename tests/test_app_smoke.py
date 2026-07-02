@@ -70,6 +70,11 @@ class FakeFundAdapter:
                 )
             ],
             sources=[overview, holdings],
+            field_sources={
+                "name": overview,
+                "stock_holdings": holdings,
+                "bond_holdings": holdings,
+            },
             errors=["销售服务费采用基金档案披露值"],
         )
 
@@ -146,6 +151,7 @@ def test_query_renders_comparison_holdings_sources_warnings_and_export(monkeypat
     assert "累计收益" in markdown and "夏普比率" in markdown
     assert "历史业绩不代表未来表现" in markdown
     assert "不构成投资建议" in markdown
+    assert "https://akshare.akfamily.xyz/data/fund/fund_public.html" in markdown
 
     downloads = at.get("download_button")
     assert len(downloads) == 1
@@ -161,3 +167,32 @@ def test_force_refresh_increments_only_the_nonce(monkeypatch):
 
     assert not at.exception
     assert at.session_state["refresh_nonce"] == 1
+
+
+def test_cache_provenance_is_live_on_first_load_and_cached_on_second(monkeypatch):
+    monkeypatch.setattr(app, "create_fund_adapter", FakeFundAdapter)
+    monkeypatch.setattr(app, "create_rate_adapter", FakeRateAdapter)
+
+    first = app.load_comparison_data(("000001",), 252, 0)
+    second = app.load_comparison_data(("000001",), 252, 0)
+
+    def cached_flags(result):
+        fund = result.funds[0]
+        return [
+            *(source.cached for source in fund.sources),
+            *(source.cached for source in fund.field_sources.values()),
+            *(holding.source.cached for holding in fund.stock_holdings),
+            *(holding.source.cached for holding in fund.bond_holdings),
+            result.risk_free_rate.source.cached,
+        ]
+
+    assert cached_flags(first) and not any(cached_flags(first))
+    assert all(cached_flags(second))
+
+
+def test_accessible_accent_and_focus_colors_are_opaque():
+    source = open(app.__file__, encoding="utf-8").read()
+
+    assert "--cyan: #0B6674;" in source
+    assert "outline: 3px solid #0B6674" in source
+    assert "rgba(42,166,184,.42)" not in source

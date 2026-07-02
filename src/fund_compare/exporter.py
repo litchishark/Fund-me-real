@@ -21,6 +21,7 @@ PERCENT_FORMAT = "0.00%"
 DATE_FORMAT = "yyyy-mm-dd"
 DATETIME_FORMAT = "yyyy-mm-dd hh:mm:ss"
 NO_DATA = "暂无数据"
+AKSHARE_DOCS_URL = "https://akshare.akfamily.xyz/data/fund/fund_public.html"
 
 COMPARISON_BASE_COLUMNS = (
     "基金代码",
@@ -185,6 +186,11 @@ def _write_dataframes(writer: pd.ExcelWriter, result: ComparisonResult) -> None:
 
 def _append_methodology(sheet, result: ComparisonResult, trading_days: int) -> None:
     row = sheet.max_row + 2
+    sheet.cell(row, 1, "AKShare 公募基金接口文档").font = Font(bold=True)
+    docs_cell = sheet.cell(row, 2, AKSHARE_DOCS_URL)
+    docs_cell.hyperlink = AKSHARE_DOCS_URL
+    docs_cell.style = "Hyperlink"
+    row += 2
     sheet.cell(row, 1, "计算口径与假设").font = Font(bold=True)
     methodology = [
         "累计收益 = 期末净值 / 期初净值 - 1；不进行区间外推。",

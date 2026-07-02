@@ -1,4 +1,8 @@
+import inspect
+import queue
 import re
+import threading
+import time
 from collections.abc import Callable
 from datetime import date, datetime
 from typing import Any
@@ -12,9 +16,64 @@ from fund_compare.sources import eastmoney_urls
 class AkshareFundAdapter:
     """Normalize AKShare public-fund endpoints into a FundSnapshot."""
 
-    def __init__(self, client: Any, clock: Callable[[], datetime]):
+    def __init__(
+        self,
+        client: Any,
+        clock: Callable[[], datetime],
+        *,
+        call_timeout: float = 15.0,
+        retry_backoff: tuple[float, float] = (0.1, 0.25),
+        sleep: Callable[[float], None] = time.sleep,
+    ):
         self._client = client
         self._clock = clock
+        self._call_timeout = call_timeout
+        self._retry_backoff = retry_backoff
+        self._sleep = sleep
+
+    def _call_akshare(self, operation: Callable[..., Any], /, **kwargs: Any) -> Any:
+        call_kwargs = dict(kwargs)
+        try:
+            parameters = inspect.signature(operation).parameters
+        except (TypeError, ValueError):
+            parameters = {}
+        if "timeout" in parameters and "timeout" not in call_kwargs:
+            call_kwargs["timeout"] = self._call_timeout
+
+        last_error: BaseException | None = None
+        for attempt in range(3):
+            outcome: queue.Queue[tuple[bool, Any]] = queue.Queue(maxsize=1)
+
+            def invoke() -> None:
+                try:
+                    outcome.put((True, operation(**call_kwargs)))
+                except BaseException as exc:
+                    outcome.put((False, exc))
+
+            worker = threading.Thread(
+                target=invoke,
+                name=f"akshare-{getattr(operation, '__name__', 'call')}",
+                daemon=True,
+            )
+            worker.start()
+            try:
+                succeeded, value = outcome.get(timeout=self._call_timeout)
+            except queue.Empty:
+                last_error = TimeoutError(
+                    f"AKShare call exceeded {self._call_timeout:g} seconds"
+                )
+            else:
+                if succeeded:
+                    return value
+                if not isinstance(value, (ConnectionError, TimeoutError, OSError)):
+                    raise value
+                last_error = value
+
+            if attempt < 2:
+                self._sleep(self._retry_backoff[attempt])
+
+        assert last_error is not None
+        raise last_error
 
     def fetch(self, code: str) -> FundSnapshot:
         snapshot = FundSnapshot(code=code)
@@ -43,7 +102,9 @@ class AkshareFundAdapter:
         fetched_at: datetime,
         urls: dict[str, str],
     ) -> None:
-        frame = self._client.fund_individual_basic_info_xq(symbol=code)
+        frame = self._call_akshare(
+            self._client.fund_individual_basic_info_xq, symbol=code
+        )
         values = dict(zip(frame["item"], frame["value"], strict=False))
         snapshot.name = _text_or_none(
             values.get("基金简称", values.get("基金名称"))
@@ -80,7 +141,9 @@ class AkshareFundAdapter:
         fetched_at: datetime,
         urls: dict[str, str],
     ) -> None:
-        frame = self._client.fund_fee_em(symbol=code, indicator="运作费用")
+        frame = self._call_akshare(
+            self._client.fund_fee_em, symbol=code, indicator="运作费用"
+        )
         fees = _operation_fees(frame)
         snapshot.management_fee = _text_or_none(fees.get("管理费率"))
         snapshot.custody_fee = _text_or_none(fees.get("托管费率"))
@@ -107,11 +170,15 @@ class AkshareFundAdapter:
         urls: dict[str, str],
     ) -> None:
         try:
-            frame = self._client.fund_fee_em(
-                symbol=code, indicator="申购费率（前端）"
+            frame = self._call_akshare(
+                self._client.fund_fee_em,
+                symbol=code,
+                indicator="申购费率（前端）",
             )
         except (AssertionError, KeyError):
-            frame = self._client.fund_fee_em(symbol=code, indicator="申购费率")
+            frame = self._call_akshare(
+                self._client.fund_fee_em, symbol=code, indicator="申购费率"
+            )
         snapshot.subscription_fee = _format_fee_tiers(
             frame,
             ("申购金额", "适用金额"),
@@ -134,7 +201,9 @@ class AkshareFundAdapter:
         fetched_at: datetime,
         urls: dict[str, str],
     ) -> None:
-        frame = self._client.fund_fee_em(symbol=code, indicator="赎回费率")
+        frame = self._call_akshare(
+            self._client.fund_fee_em, symbol=code, indicator="赎回费率"
+        )
         snapshot.redemption_fee = _format_fee_tiers(
             frame,
             ("持有期限", "适用期限"),
@@ -157,8 +226,10 @@ class AkshareFundAdapter:
         fetched_at: datetime,
         urls: dict[str, str],
     ) -> None:
-        frame = self._client.fund_open_fund_info_em(
-            symbol=code, indicator="单位净值走势"
+        frame = self._call_akshare(
+            self._client.fund_open_fund_info_em,
+            symbol=code,
+            indicator="单位净值走势",
         )
         normalized = pd.DataFrame(
             {
@@ -191,8 +262,8 @@ class AkshareFundAdapter:
         fetched_at: datetime,
         urls: dict[str, str],
     ) -> None:
-        frame = self._client.fund_portfolio_hold_em(
-            symbol=code, date=str(fetched_at.year)
+        frame = self._fetch_holding_years(
+            self._client.fund_portfolio_hold_em, code, fetched_at.year
         )
         snapshot.stock_holdings = self._normalize_holdings(
             frame,
@@ -214,8 +285,8 @@ class AkshareFundAdapter:
         fetched_at: datetime,
         urls: dict[str, str],
     ) -> None:
-        frame = self._client.fund_portfolio_bond_hold_em(
-            symbol=code, date=str(fetched_at.year)
+        frame = self._fetch_holding_years(
+            self._client.fund_portfolio_bond_hold_em, code, fetched_at.year
         )
         snapshot.bond_holdings = self._normalize_holdings(
             frame,
@@ -229,6 +300,21 @@ class AkshareFundAdapter:
             source = snapshot.bond_holdings[0].source
             snapshot.sources.append(source)
             snapshot.field_sources["bond_holdings"] = source
+
+    def _fetch_holding_years(
+        self,
+        operation: Callable[..., pd.DataFrame],
+        code: str,
+        current_year: int,
+    ) -> pd.DataFrame:
+        current = self._call_akshare(
+            operation, symbol=code, date=str(current_year)
+        )
+        if not current.empty:
+            return current
+        return self._call_akshare(
+            operation, symbol=code, date=str(current_year - 1)
+        )
 
     @staticmethod
     def _normalize_holdings(

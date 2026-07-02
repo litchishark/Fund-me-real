@@ -1,4 +1,6 @@
 from datetime import date, datetime
+from threading import Event, current_thread
+from time import monotonic
 
 import pandas as pd
 import pytest
@@ -70,7 +72,9 @@ class FakeAkshare:
 
     def fund_portfolio_hold_em(self, symbol: str, date: str) -> pd.DataFrame:
         self.symbols.append(symbol)
-        assert date == "2025"
+        assert date in {"2025", "2024"}
+        if date == "2024":
+            return pd.DataFrame()
         return pd.DataFrame(
             {
                 "股票代码": ["600519"],
@@ -84,7 +88,9 @@ class FakeAkshare:
         self, symbol: str, date: str
     ) -> pd.DataFrame:
         self.symbols.append(symbol)
-        assert date == "2025"
+        assert date in {"2025", "2024"}
+        if date == "2024":
+            return pd.DataFrame()
         if self.bond_error is not None:
             raise self.bond_error
         return pd.DataFrame(
@@ -177,6 +183,8 @@ def test_bond_endpoint_failure_keeps_other_fetched_categories():
 
 class MultiPeriodAkshare(FakeAkshare):
     def fund_portfolio_hold_em(self, symbol: str, date: str) -> pd.DataFrame:
+        if date == "2024":
+            return pd.DataFrame()
         latest = pd.DataFrame(
             {
                 "股票代码": [f"S{number:02d}" for number in range(1, 13)],
@@ -198,6 +206,8 @@ class MultiPeriodAkshare(FakeAkshare):
     def fund_portfolio_bond_hold_em(
         self, symbol: str, date: str
     ) -> pd.DataFrame:
+        if date == "2024":
+            return pd.DataFrame()
         latest = pd.DataFrame(
             {
                 "债券代码": [f"B{number:02d}" for number in range(1, 12)],
@@ -269,6 +279,8 @@ class MalformedPercentageAkshare(FakeAkshare):
         )
 
     def fund_portfolio_hold_em(self, symbol: str, date: str) -> pd.DataFrame:
+        if date == "2024":
+            return pd.DataFrame()
         return pd.DataFrame(
             {
                 "股票代码": ["VALID-1", "INVALID", "VALID-2"],
@@ -310,6 +322,8 @@ def test_malformed_holding_weight_skips_only_that_row():
 
 class InvalidLatestHoldingsAkshare(FakeAkshare):
     def fund_portfolio_hold_em(self, symbol: str, date: str) -> pd.DataFrame:
+        if date == "2024":
+            return pd.DataFrame()
         return pd.DataFrame(
             {
                 "股票代码": ["OLDER", "LATEST-1", "LATEST-2"],
@@ -332,6 +346,193 @@ def test_invalid_latest_holding_weights_do_not_fall_back_to_older_period():
     assert result.stock_holdings == []
     assert "stock_holdings" not in result.field_sources
     assert "股票持仓：最新报告期无有效权重" in result.errors
+
+
+class YearBoundaryHoldingsAkshare(FakeAkshare):
+    def fund_portfolio_hold_em(self, symbol: str, date: str) -> pd.DataFrame:
+        if date == "2025":
+            return pd.DataFrame()
+        assert date == "2024"
+        return pd.DataFrame(
+            {
+                "股票代码": ["YEAR-END-STOCK"],
+                "股票名称": ["跨年股票"],
+                "占净值比例": ["7.25%"],
+                "季度": ["2024年4季度股票投资明细"],
+            }
+        )
+
+    def fund_portfolio_bond_hold_em(
+        self, symbol: str, date: str
+    ) -> pd.DataFrame:
+        if date == "2025":
+            return pd.DataFrame()
+        assert date == "2024"
+        return pd.DataFrame(
+            {
+                "债券代码": ["YEAR-END-BOND"],
+                "债券名称": ["跨年债券"],
+                "占净值比例": ["4.50%"],
+                "季度": ["2024年4季度债券投资明细"],
+            }
+        )
+
+
+def test_january_holdings_fall_back_to_latest_disclosure_from_prior_query_year():
+    result = AkshareFundAdapter(
+        YearBoundaryHoldingsAkshare(), clock=lambda: NOW
+    ).fetch("012345")
+
+    assert [holding.code for holding in result.stock_holdings] == [
+        "YEAR-END-STOCK"
+    ]
+    assert [holding.code for holding in result.bond_holdings] == [
+        "YEAR-END-BOND"
+    ]
+    assert result.stock_holdings[0].report_period == date(2024, 12, 31)
+    assert result.bond_holdings[0].report_period == date(2024, 12, 31)
+
+
+class CurrentHoldingsWithFailingPriorYear(FakeAkshare):
+    def __init__(self):
+        super().__init__()
+        self.stock_years: list[str] = []
+        self.bond_years: list[str] = []
+
+    def fund_portfolio_hold_em(self, symbol: str, date: str) -> pd.DataFrame:
+        self.stock_years.append(date)
+        if date == "2024":
+            raise AssertionError("prior stock year must not be called")
+        return super().fund_portfolio_hold_em(symbol, date)
+
+    def fund_portfolio_bond_hold_em(
+        self, symbol: str, date: str
+    ) -> pd.DataFrame:
+        self.bond_years.append(date)
+        if date == "2024":
+            raise AssertionError("prior bond year must not be called")
+        return super().fund_portfolio_bond_hold_em(symbol, date)
+
+
+def test_nonempty_current_holdings_skip_failing_prior_year_for_both_assets():
+    client = CurrentHoldingsWithFailingPriorYear()
+
+    result = AkshareFundAdapter(client, clock=lambda: NOW).fetch("012345")
+
+    assert result.stock_holdings
+    assert result.bond_holdings
+    assert client.stock_years == ["2025"]
+    assert client.bond_years == ["2025"]
+    assert not any(
+        error.startswith(("股票持仓：", "债券持仓："))
+        for error in result.errors
+    )
+
+
+class MalformedCurrentWithFailingPriorYear(InvalidLatestHoldingsAkshare):
+    def __init__(self):
+        super().__init__()
+        self.stock_years: list[str] = []
+
+    def fund_portfolio_hold_em(self, symbol: str, date: str) -> pd.DataFrame:
+        self.stock_years.append(date)
+        if date == "2024":
+            raise AssertionError("prior stock year must not be called")
+        return super().fund_portfolio_hold_em(symbol, date)
+
+
+def test_nonempty_malformed_current_holdings_do_not_query_or_fall_back_to_prior():
+    client = MalformedCurrentWithFailingPriorYear()
+
+    result = AkshareFundAdapter(client, clock=lambda: NOW).fetch("012345")
+
+    assert result.stock_holdings == []
+    assert client.stock_years == ["2025"]
+    assert "股票持仓：最新报告期无有效权重" in result.errors
+
+
+def test_akshare_call_retries_transient_failure_then_succeeds():
+    attempts = 0
+
+    def flaky() -> str:
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise ConnectionError("temporary")
+        return "ok"
+
+    adapter = AkshareFundAdapter(
+        object(),
+        clock=lambda: NOW,
+        call_timeout=0.1,
+        retry_backoff=(0, 0),
+    )
+
+    assert adapter._call_akshare(flaky) == "ok"
+    assert attempts == 3
+
+
+def test_akshare_call_preserves_error_after_three_transient_failures():
+    attempts = 0
+
+    def unavailable() -> None:
+        nonlocal attempts
+        attempts += 1
+        raise ConnectionError("still unavailable")
+
+    adapter = AkshareFundAdapter(
+        object(),
+        clock=lambda: NOW,
+        call_timeout=0.1,
+        retry_backoff=(0, 0),
+    )
+
+    with pytest.raises(ConnectionError, match="still unavailable"):
+        adapter._call_akshare(unavailable)
+    assert attempts == 3
+
+
+def test_akshare_call_timeout_is_bounded_and_blocked_worker_is_daemon():
+    release = Event()
+    worker_daemon: list[bool] = []
+
+    def blocked() -> None:
+        worker_daemon.append(current_thread().daemon)
+        release.wait(5)
+
+    adapter = AkshareFundAdapter(
+        object(),
+        clock=lambda: NOW,
+        call_timeout=0.01,
+        retry_backoff=(0, 0),
+    )
+    started = monotonic()
+    try:
+        with pytest.raises(TimeoutError, match="AKShare"):
+            adapter._call_akshare(blocked)
+    finally:
+        release.set()
+
+    assert monotonic() - started < 0.2
+    assert worker_daemon == [True, True, True]
+
+
+def test_akshare_call_passes_timeout_when_endpoint_declares_it():
+    received: list[float] = []
+
+    def timeout_aware(*, timeout: float) -> str:
+        received.append(timeout)
+        return "ok"
+
+    adapter = AkshareFundAdapter(
+        object(),
+        clock=lambda: NOW,
+        call_timeout=1.25,
+        retry_backoff=(0, 0),
+    )
+
+    assert adapter._call_akshare(timeout_aware) == "ok"
+    assert received == [1.25]
 
 
 class CurrentAkshareContract(FakeAkshare):
